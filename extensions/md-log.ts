@@ -8,9 +8,12 @@
  *
  * Captures only reading-relevant content:
  *   - user prompts
- *   - assistant text (lesson prose)
+ *   - assistant text (lesson prose), including messages sent via the
+ *     send_to_user tool (prose delivered mid-turn)
  *   - quiz / ask_user_question Q&A blocks
- * Other tools (bash, read, write, edit, ...) are omitted.
+ *   - bash / write / edit activity, as COLLAPSED callouts (expand in Obsidian),
+ *     so demos the agent runs are visible without cluttering the lesson
+ * Other tools (read, search, subagents, ...) are omitted.
  *
  * Quiz/ask questions are written BEFORE the user answers (on tool_call), so the
  * reader sees the question appear live; the answer + feedback are appended on
@@ -30,6 +33,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 const QA_TOOLS = new Set(["quiz", "ask_user_question"]);
+const ACTIVITY_TOOLS = new Set(["bash", "write", "edit"]);
+const MAX_ACTIVITY_LINES = 40;
 
 export default function mdLog(pi: ExtensionAPI) {
 	let logFile: string | null = null;
@@ -174,7 +179,63 @@ export default function mdLog(pi: ExtensionAPI) {
 			body.push("");
 			for (const line of String(details.explanation).split("\n")) body.push(line);
 		}
+		if (details?.paused) {
+			body.push("");
+			body.push("⏸ Paused to ask a question");
+		}
 		return callout(type, title, body);
+	}
+
+	// Code fence longer than any backtick run inside the content, so output that
+	// itself contains ``` can't break out of the block.
+	function fenced(content: string, lang = ""): string[] {
+		const longest = Math.max(2, ...(content.match(/`+/g) || []).map((m) => m.length));
+		const fence = "`".repeat(longest + 1);
+		return [`${fence}${lang}`, ...content.split("\n"), fence];
+	}
+
+	function trimLines(text: string, max = MAX_ACTIVITY_LINES): string {
+		const lines = text.replace(/\s+$/, "").split("\n");
+		if (lines.length <= max) return lines.join("\n");
+		return [...lines.slice(0, max), `… (${lines.length - max} more lines)`].join("\n");
+	}
+
+	function resultText(content: any): string {
+		if (!Array.isArray(content)) return typeof content === "string" ? content : "";
+		return content.filter((c: any) => c?.type === "text").map((c: any) => c.text).join("\n");
+	}
+
+	// Collapsed callout (`[!type]-`) for tool activity: title is a one-line
+	// summary, body expands to the command/content and trimmed output.
+	function activityCallout(toolName: string, input: any, content: any, isError: boolean): string | null {
+		const body: string[] = [];
+		let title: string;
+		if (toolName === "bash") {
+			const command = String(input?.command ?? "");
+			const firstLine = command.split("\n")[0];
+			title = `Ran: ${firstLine.length > 80 ? `${firstLine.slice(0, 80)}…` : firstLine}`;
+			body.push(...fenced(command, "bash"));
+			const output = trimLines(resultText(content));
+			if (output) {
+				body.push("");
+				body.push(...fenced(output));
+			}
+		} else if (toolName === "write") {
+			const filePath = String(input?.path ?? "");
+			title = `Wrote: ${filePath}`;
+			const ext = path.extname(filePath).slice(1);
+			body.push(...fenced(trimLines(String(input?.content ?? "")), ext));
+		} else if (toolName === "edit") {
+			title = `Edited: ${String(input?.path ?? "")}`;
+			const output = trimLines(resultText(content));
+			if (output) body.push(...fenced(output));
+		} else {
+			return null;
+		}
+		if (isError) title += " (failed)";
+		const lines = [`> [!example]- ${title}`];
+		for (const line of body) lines.push(line.length === 0 ? ">" : `> ${line}`);
+		return lines.join("\n");
 	}
 
 	function answerCalloutAsk(details: any): string {
@@ -232,6 +293,11 @@ export default function mdLog(pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, _ctx) => {
 		if (!logFile) return;
 		const toolName = (event as any).toolName;
+		if (toolName === "send_to_user") {
+			const message = String((event as any).input?.message ?? "").trim();
+			if (message) await withLock(() => appendToFile(assistantBlock(message)));
+			return;
+		}
 		if (toolName !== "ask_user_question") return;
 		const input = (event as any).input || {};
 		const question: string = input.question || "";
@@ -268,6 +334,12 @@ export default function mdLog(pi: ExtensionAPI) {
 	pi.on("tool_result", async (event, _ctx) => {
 		if (!logFile) return;
 		const toolName = (event as any).toolName;
+		if (ACTIVITY_TOOLS.has(toolName)) {
+			const e = event as any;
+			const block = activityCallout(toolName, e.input, e.content, e.isError === true);
+			if (block) await withLock(() => appendToFile(block));
+			return;
+		}
 		if (!QA_TOOLS.has(toolName)) return;
 		const details = (event as any).details;
 		const block = toolName === "quiz"
@@ -391,7 +463,7 @@ export default function mdLog(pi: ExtensionAPI) {
 			if (msg.role === "assistant") {
 				// Index tool calls for later pairing.
 				for (const c of msg.content || []) {
-					if (c.type === "toolCall" && QA_TOOLS.has(c.name)) {
+					if (c.type === "toolCall" && (QA_TOOLS.has(c.name) || ACTIVITY_TOOLS.has(c.name))) {
 						toolCallArgs.set(c.id, { name: c.name, args: c.arguments });
 					}
 				}
@@ -400,10 +472,24 @@ export default function mdLog(pi: ExtensionAPI) {
 					.map((c: any) => (c.text as string).trim())
 					.filter((t: string) => t.length > 0);
 				if (textParts.length > 0) blocks.push(assistantBlock(textParts.join("\n\n")));
+				// Messages delivered via send_to_user, in call order (same order the
+				// live handlers write them: message text first, then tool calls).
+				for (const c of msg.content || []) {
+					if (c.type === "toolCall" && c.name === "send_to_user") {
+						const message = String(c.arguments?.message ?? "").trim();
+						if (message) blocks.push(assistantBlock(message));
+					}
+				}
 				continue;
 			}
 
 			if (msg.role === "toolResult") {
+				if (ACTIVITY_TOOLS.has(msg.toolName)) {
+					const tc = toolCallArgs.get(msg.toolCallId);
+					const block = activityCallout(msg.toolName, tc?.args, msg.content, msg.isError === true);
+					if (block) blocks.push(block);
+					continue;
+				}
 				if (!QA_TOOLS.has(msg.toolName)) continue;
 				const tc = toolCallArgs.get(msg.toolCallId);
 				// Question block. For quiz, use the persisted result's `details.options`

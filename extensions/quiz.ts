@@ -9,6 +9,7 @@ import {
 	wrapTextWithAnsi,
 } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
+import { SKIPPED_MESSAGE, skipRemainingPopups, takeSkip, withUILock } from "./lib/popup-batch.ts";
 
 // ────────────────────────────────────────────────────────────────────────────
 // quiz — a GRADED sibling of ask_user_question.
@@ -56,7 +57,14 @@ interface QuizResponse {
 	dontKnow: boolean;
 	note?: string;
 	answers: OptionAnswer[];
+	// User pressed the pause key on the feedback screen: they want the turn back
+	// to ask something, so the agent's run ends after this result.
+	paused?: boolean;
 }
+
+// Feedback-screen key that submits the answer AND hands the turn back to the
+// user (the run terminates, so they get the normal editor).
+const PAUSE_KEY = "a";
 
 type QuizStatus = "answered" | "cancelled" | "unavailable";
 type QuizMode = "single-select" | "multi-select";
@@ -77,6 +85,7 @@ interface QuizResultDetails {
 	correct?: boolean;
 	dontKnow?: boolean; // user selected "I don't know" instead of guessing
 	note?: string; // optional free-text from the always-present note field (any answer)
+	paused?: boolean; // user ended the run after this answer to ask something
 	explanation?: string;
 	message?: string;
 }
@@ -234,13 +243,28 @@ function buildStructuredResult(
 	options?: DisplayedOption[],
 	dontKnow?: boolean,
 	note?: string,
+	paused?: boolean,
 ): QuizResultDetails {
-	return { status, question, context, mode, answers, correctIndices, options, correct, dontKnow, note, explanation, message };
+	return { status, question, context, mode, answers, correctIndices, options, correct, dontKnow, note, paused, explanation, message };
 }
 
 function cancelledResult(question: string, mode: QuizMode, correctIndices: number[], context?: string) {
 	const message = "User cancelled the quiz";
 	return {
+		// Esc on a popup means "stop": end the run and give the user the turn,
+		// instead of letting the agent carry on without them.
+		terminate: true,
+		content: [{ type: "text" as const, text: message }],
+		details: buildStructuredResult("cancelled", question, mode, [], correctIndices, undefined, undefined, context, message),
+	};
+}
+
+// Quiz skipped because the user paused/cancelled an earlier quiz in the same
+// response. Terminating, so it doesn't keep the run alive.
+function skippedResult(question: string, mode: QuizMode, correctIndices: number[], context?: string) {
+	const message = SKIPPED_MESSAGE;
+	return {
+		terminate: true,
 		content: [{ type: "text" as const, text: message }],
 		details: buildStructuredResult("cancelled", question, mode, [], correctIndices, undefined, undefined, context, message),
 	};
@@ -267,7 +291,7 @@ function buildResult(
 	correctIndices: number[],
 	explanation: string | undefined,
 ) {
-	const { dontKnow, note, answers } = response;
+	const { dontKnow, note, answers, paused } = response;
 	const selectedIndices = answers.map((a) => a.index);
 	// "I don't know" is never counted as correct — it's a distinct outcome.
 	const correct = dontKnow ? false : isCorrect(selectedIndices, correctIndices);
@@ -288,8 +312,10 @@ function buildResult(
 		if (note) text += `\nUser's note: ${note}`;
 	}
 	if (explanation) text += `\nExplanation: ${explanation}`;
+	if (paused) text += `\nThe user paused here to ask you a question. They will type it as their next message.`;
 
 	return {
+		terminate: paused === true,
 		content: [{ type: "text" as const, text }],
 		details: buildStructuredResult(
 			"answered",
@@ -304,6 +330,7 @@ function buildResult(
 			displayedOptions,
 			dontKnow,
 			note,
+			paused,
 		),
 	};
 }
@@ -374,7 +401,7 @@ function renderFeedback(
 		addWrapped(lines, theme.fg("text", explanation), width, " ");
 	}
 	lines.push("");
-	add(theme.fg("dim", " Enter/Esc to continue"));
+	add(theme.fg("dim", ` Enter continue • ${PAUSE_KEY} pause to ask a question`));
 }
 
 // Top border + question + optional context. Shared by both components.
@@ -471,6 +498,8 @@ async function askSingleChoice(
 				if (phase === "feedback") {
 					if (matchesKey(data, Key.enter) || matchesKey(data, Key.escape)) {
 						done(response());
+					} else if (data.toLowerCase() === PAUSE_KEY) {
+						done({ ...response(), paused: true });
 					}
 					return;
 				}
@@ -689,6 +718,8 @@ async function askMultiChoice(
 				if (phase === "feedback") {
 					if (matchesKey(data, Key.enter) || matchesKey(data, Key.escape)) {
 						done(response());
+					} else if (data.toLowerCase() === PAUSE_KEY) {
+						done({ ...response(), paused: true });
 					}
 					return;
 				}
@@ -846,33 +877,6 @@ function sortAnswers(answers: OptionAnswer[]): OptionAnswer[] {
 	return [...answers].sort((a, b) => a.index - b.index);
 }
 
-// Shared UI mutex. ctx.ui.custom()/editor can only handle one active call at
-// a time, so ALL pop-up-style tools (quiz, ask_user_question, ...) must
-// serialize against each other, not just against themselves. We stash one
-// mutex on globalThis so separate extension files can share it without
-// importing each other.
-const SHARED_UI_LOCK_KEY = "__piSharedUiLock";
-function getSharedUiLock() {
-	const g = globalThis as any;
-	if (!g[SHARED_UI_LOCK_KEY]) {
-		let chain: Promise<void> = Promise.resolve();
-		g[SHARED_UI_LOCK_KEY] = {
-			withLock<T>(fn: () => T | Promise<T>): Promise<T> {
-				const prev = chain;
-				let release: () => void;
-				chain = new Promise<void>((r) => { release = r; });
-				return prev.then(fn).finally(() => release!());
-			},
-		};
-	}
-	return g[SHARED_UI_LOCK_KEY] as { withLock<T>(fn: () => T | Promise<T>): Promise<T> };
-}
-const sharedUiLock = getSharedUiLock();
-
-function withUILock<T>(fn: () => Promise<T>): Promise<T> {
-	return sharedUiLock.withLock(fn);
-}
-
 export default function quiz(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "quiz",
@@ -900,7 +904,7 @@ export default function quiz(pi: ExtensionAPI) {
 		],
 		parameters: QuizParams,
 
-		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			const context = params.details?.trim() || undefined;
 			const explanation = params.explanation.trim();
 			const mode: QuizMode = params.multiSelect ? "multi-select" : "single-select";
@@ -918,17 +922,9 @@ export default function quiz(pi: ExtensionAPI) {
 				options = shuffleOptions(options);
 			}
 
-			// Emit the true (post-shuffle) display order immediately, before the UI
-			// blocks on the user's answer. Listeners such as md-log rely on this to
-			// show the question in the SAME order the user actually sees it, instead
-			// of the pre-shuffle order the agent originally wrote in its tool call.
-			// Deliberately omits correctIndices/explanation — this fires before the
-			// user has answered and must not leak the answer.
-			onUpdate?.({
-				content: [{ type: "text", text: "Awaiting user response..." }],
-				details: { options: options.map((o, i) => ({ index: i + 1, label: o.label })) },
-			});
-
+			// Validate everything BEFORE emitting the display-order update below:
+			// md-log writes the question on that update, so a rejected quiz would
+			// otherwise leave an orphan question in the log.
 			const { indices: correctIndices, error: correctError } = resolveCorrect(
 				params.correctAnswer as string | string[],
 				options,
@@ -952,15 +948,49 @@ export default function quiz(pi: ExtensionAPI) {
 				return unavailableResult(params.question, mode, `quiz ${correctError}`, correctIndices, context);
 			}
 
+			// A single-select quiz with several correct values can never be answered
+			// correctly (the user can pick only one). Reject instead of silently
+			// grading every answer wrong.
+			if (mode === "single-select" && correctIndices.length > 1) {
+				return unavailableResult(
+					params.question,
+					mode,
+					"quiz correctAnswer lists several values but multiSelect is not true; set multiSelect: true or give exactly one correct value",
+					correctIndices,
+					context,
+				);
+			}
+
 			if (!ctx.hasUI) {
 				return unavailableResult(params.question, mode, "quiz requires interactive mode UI", correctIndices, context);
 			}
 
 			return withUILock(async () => {
+				// Sibling quizzes from the same response queue on the UI lock. If the
+				// user paused or cancelled an earlier one, skip this one: showing it
+				// would make them answer more questions before getting the turn, and
+				// a non-terminating answer here would cancel the stop (pi ends the
+				// run only when every result in the batch is terminating).
+				if (takeSkip(toolCallId)) {
+					return skippedResult(params.question, mode, correctIndices, context);
+				}
+
+				// Emit the true (post-shuffle) display order right before the popup
+				// opens. Listeners such as md-log rely on this to log the question in
+				// the SAME order the user sees it (not the pre-shuffle order in the
+				// tool call), and in display order when several quizzes queue up.
+				// Deliberately omits correctIndices/explanation: this fires before the
+				// user has answered and must not leak the answer.
+				onUpdate?.({
+					content: [{ type: "text", text: "Awaiting user response..." }],
+					details: { options: options.map((o, i) => ({ index: i + 1, label: o.label })) },
+				});
+
 				const response =
 					mode === "single-select"
 						? await askSingleChoice(ctx, params.question, context, options, correctIndices, explanation)
 						: await askMultiChoice(ctx, params.question, context, options, correctIndices, explanation);
+				if (!response || response.paused) skipRemainingPopups(ctx, toolCallId);
 				if (!response) {
 					return cancelledResult(params.question, mode, correctIndices, context);
 				}
@@ -975,9 +1005,11 @@ export default function quiz(pi: ExtensionAPI) {
 			// order shown during streaming would be stale/misleading. The full option
 			// list is rendered — in its true display order — by renderResult after the
 			// user answers.
-			const options = normalizeOptions(
-				args.options as Array<{ label: string; value?: string; description?: string }> | undefined,
-			);
+			// Count defensively: args stream in partially (an option may not have a
+			// label yet), and normalizeOptions throws on duplicate values.
+			const options = Array.isArray(args.options)
+				? (args.options as any[]).filter((o) => typeof o?.label === "string" && o.label.trim().length > 0)
+				: [];
 			let text = theme.fg("toolTitle", theme.bold("quiz ")) + theme.fg("muted", args.question);
 			if (args.multiSelect) {
 				text += theme.fg("dim", " [multi-select]");
@@ -989,9 +1021,14 @@ export default function quiz(pi: ExtensionAPI) {
 			return new Text(text, 0, 0);
 		},
 
-		renderResult(result, _options, theme) {
+		renderResult(result, renderOptions, theme) {
 			const details = result.details as QuizResultDetails | undefined;
-			if (!details) {
+			// The pre-answer onUpdate carries only { options } — no status/answers.
+			// Don't try to grade it (that used to throw on details.answers).
+			if ((renderOptions as any)?.isPartial) {
+				return new Text(theme.fg("dim", "Awaiting answer…"), 0, 0);
+			}
+			if (!details || !details.status) {
 				const first = result.content[0];
 				return new Text(first?.type === "text" ? first.text : "", 0, 0);
 			}
@@ -1050,6 +1087,9 @@ export default function quiz(pi: ExtensionAPI) {
 
 			if (details.note) {
 				lines.push(theme.fg("muted", `Note: ${details.note}`));
+			}
+			if (details.paused) {
+				lines.push(theme.fg("warning", "⏸ Paused to ask a question"));
 			}
 
 			if (details.explanation) {

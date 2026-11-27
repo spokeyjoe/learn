@@ -11,7 +11,8 @@ This is a personal system I built for myself, shared as-is. Built as a pi config
 - `skills/teach/` — the philosophy and the process
 - `skills/visualize/` — adds a correct, minimal diagram to a lesson when an idea is clearer as a picture
 - `extensions/ask-user-question/` — the agent asks you questions through a UI popup
-- `extensions/quiz/` — graded questions with instant feedback (✓/✗, correct answer, explanation)
+- `extensions/quiz/` — graded questions with instant feedback (✓/✗, correct answer, explanation); press `a` after answering to pause and ask a question
+- `extensions/send-to-user/` — lets the agent show you a message mid-lesson exactly as written (text between tool calls can be summarized or hidden by some providers)
 - `extensions/md-log/` — link a markdown file to the session
 - `extensions/visual-tools/` — tools for visualization subagents
 - `agents/` — `researcher`, `svg-maker`, `mermaid-maker`: the subagents the system delegates to
@@ -31,6 +32,14 @@ Then open pi in that directory. (Or copy the pieces you want into your existing 
 - [pi](https://github.com/earendil-works/pi)
 - A subagent implementation, so the system can spawn the researcher and the visual makers. Recommended: [pi-interactive-subagents](https://github.com/amosblomqvist/pi-interactive-subagents) (tmux only). With it, everything works out of the box. Any other implementation works too, but expect to adapt the agent definitions, e.g. `agents/researcher.md` lists `safe_bash` in its tools, which is specific to that extension.
 - `ask-user-question` — use the copy bundled here. If your setup already has an `ask-user-question` extension, use **this** one in its place. Popups from different extensions serialize through a shared UI lock, which only works when it's the same implementation.
+
+## Tests
+
+```bash
+node .pi/tests/run.mjs
+```
+
+Regression tests for the extensions. They run against your installed pi runtime, put the agent-loop scenarios through pi's real loop with a scripted model, and drive the quiz UI with simulated keys. No network or API keys needed. Run them after every change to an extension, and add a scenario for every bug fixed.
 
 ## Notes
 

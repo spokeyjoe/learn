@@ -9,6 +9,7 @@ import {
 	wrapTextWithAnsi,
 } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
+import { SKIPPED_MESSAGE, skipRemainingPopups, takeSkip, withUILock } from "./lib/popup-batch.ts";
 
 interface AskOption {
 	label: string;
@@ -168,9 +169,12 @@ function buildStructuredResult(
 	} as AskUserQuestionResultDetails;
 }
 
-function cancelledResult(question: string, mode: AskUserQuestionMode, context?: string) {
-	const message = "User cancelled the question";
+function cancelledResult(question: string, mode: AskUserQuestionMode, context?: string, message = "User cancelled the question") {
 	return {
+		// Esc on a pop-up means "stop": end the run and give the user the turn
+		// (the run ends only if every result in the batch agrees; see
+		// lib/popup-batch.ts). Also used for pop-ups skipped after a stop.
+		terminate: true,
 		content: [{ type: "text" as const, text: message }],
 		details: buildStructuredResult("cancelled", question, mode, [], context, message),
 	};
@@ -538,33 +542,6 @@ async function askMultiChoice(
 	});
 }
 
-// Shared UI mutex. ctx.ui.custom()/editor can only handle one active call at
-// a time, so ALL pop-up-style tools (ask_user_question, quiz, ...) must
-// serialize against each other, not just against themselves. We stash one
-// mutex on globalThis so separate extension files can share it without
-// importing each other.
-const SHARED_UI_LOCK_KEY = "__piSharedUiLock";
-function getSharedUiLock() {
-	const g = globalThis as any;
-	if (!g[SHARED_UI_LOCK_KEY]) {
-		let chain: Promise<void> = Promise.resolve();
-		g[SHARED_UI_LOCK_KEY] = {
-			withLock<T>(fn: () => T | Promise<T>): Promise<T> {
-				const prev = chain;
-				let release: () => void;
-				chain = new Promise<void>((r) => { release = r; });
-				return prev.then(fn).finally(() => release!());
-			},
-		};
-	}
-	return g[SHARED_UI_LOCK_KEY] as { withLock<T>(fn: () => T | Promise<T>): Promise<T> };
-}
-const sharedUiLock = getSharedUiLock();
-
-function withUILock<T>(fn: () => Promise<T>): Promise<T> {
-	return sharedUiLock.withLock(fn);
-}
-
 export default function askUserQuestion(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "ask_user_question",
@@ -584,7 +561,7 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 		],
 		parameters: AskUserQuestionParams,
 
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+		async execute(toolCallId, params, signal, _onUpdate, ctx) {
 			const options = normalizeOptions(params.options);
 			const context = params.details?.trim() || undefined;
 			const mode: AskUserQuestionMode = options.length === 0 ? "text" : params.multiSelect ? "multi-select" : "single-select";
@@ -598,6 +575,16 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 			}
 
 			return withUILock(async () => {
+				// A pop-up earlier in this batch was paused/cancelled: don't show this one.
+				if (takeSkip(toolCallId)) {
+					return cancelledResult(params.question, mode, context, SKIPPED_MESSAGE);
+				}
+				const result = await askOnce();
+				if (result.details.status === "cancelled") skipRemainingPopups(ctx, toolCallId);
+				return result;
+			});
+
+			async function askOnce() {
 				if (mode === "text") {
 					const editorTitle = context ? `${params.question}\n\n${context}` : params.question;
 					const answer = await ctx.ui.editor(editorTitle);
@@ -622,7 +609,7 @@ export default function askUserQuestion(pi: ExtensionAPI) {
 					return cancelledResult(params.question, mode, context);
 				}
 				return buildResult(params.question, context, mode, answers);
-			});
+			}
 		},
 
 		renderCall(args, theme) {
